@@ -1,0 +1,7 @@
+#!/bin/bash
+
+if [ $(docker ps | grep redis | awk '{print $2}') ]; then
+  docker start redis
+else
+  docker run --name redis -d -p 6379:6379 redis redis-server --requirepass "password"
+fi

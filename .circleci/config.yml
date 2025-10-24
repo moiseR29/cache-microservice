@@ -1,0 +1,157 @@
+version: 2.1
+
+defaults: &defaults
+  working_directory: ~/app
+  docker:
+    - image: cimg/node:16.15.1
+
+commands:
+  boots:
+    description: 'Prepare to Deploy or validate branch'
+    steps:
+      - checkout
+      - setup_remote_docker
+      - restore_cache:
+          key: node_modules-{{ checksum "package.json" }}
+      - run:
+          name: Install node modules
+          command: yarn
+      - save_cache:
+          key: node_modules-{{ checksum "package.json" }}
+          paths:
+            - ~/app/node_modules/
+      - run:
+          name: Generate build number
+          command: |
+              dateTime=$(git show -s --format="%ci" $CIRCLE_SHA1)
+              echo "{\"build\":\"$CIRCLE_SHA1\",\"datetime\":\"$dateTime\"}" > build.json
+      - save_cache:
+          key: build-{{ .Environment.CIRCLE_BRANCH }}-{{ .Environment.CIRCLE_SHA1 }}
+          paths:
+            - ~/app/
+  linters:
+    description: 'check code'
+    steps:
+      - checkout
+      - setup_remote_docker
+      - restore_cache:
+          key: build-{{ .Environment.CIRCLE_BRANCH }}-{{ .Environment.CIRCLE_SHA1 }}
+      - run:
+          name: Run Linter
+          command: yarn lint
+      - run:
+          name: Run Prettier check
+          command: yarn prettier:check
+      #- run:
+      #    name: Tests
+      #    command: yarn test
+      #    no_output_timeout: 20m
+  slack-notification-success:
+    description: 'Slack notification CI on case success'
+    parameters:
+      to:
+        type: string
+    steps:
+      - run:
+          name: Deployment Success
+          when: on_success
+          command: |
+            curl -X POST -H 'Content-type: application/json' --data \
+              "{\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"Cache Microservices deployed\"}},{\"type\":\"context\",\"elements\":[{\"type\":\"mrkdwn\",\"text\":\"📡 << parameters.to >>\"}]}]}" \
+              https://hooks.slack.com/services/$SLACK_SERVICE_ID
+  slack-notification-failed:
+    description: 'Slack notification CI on case failed'
+    parameters:
+      to:
+        type: string
+    steps:
+      - run:
+          name: Deployment or build failed
+          when: on_fail
+          command: |
+            curl -X POST -H 'Content-type: application/json' --data \
+              "{\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"Cache Microservices deployment failed. ${CIRCLE_BUILD_URL}\"}},{\"type\":\"context\",\"elements\":[{\"type\":\"mrkdwn\",\"text\":\"❌ 📡 << parameters.to >>\"}]}]}" \
+              https://hooks.slack.com/services/$SLACK_SERVICE_ID
+  deploy:
+    description: 'deploy to lambda'
+    parameters:
+      to:
+        type: string
+    steps:
+      - restore_cache:
+          key: build-{{ .Environment.CIRCLE_BRANCH }}-{{ .Environment.CIRCLE_SHA1 }}
+      - restore_cache:
+          key: node_modules-{{ checksum "package.json" }}
+      - run:
+          name: Transpile code
+          command: yarn build
+      - run:
+          name: Deploy serverless
+          command: npx serverless deploy --stage << parameters.to >>
+
+jobs:
+  prepare:
+    <<: *defaults
+    steps:
+      - boots
+  test:
+    <<: *defaults
+    steps:
+      - linters
+  deploy-phoebe:
+    <<: *defaults
+    steps:
+      - deploy:
+          to: 'phoebe'
+      - slack-notification-success:
+          to: 'phoebe'
+      - slack-notification-failed:
+          to: 'phoebe'
+  deploy-titan:
+    <<: *defaults
+    steps:
+      - deploy:
+          to: 'titan'
+      - slack-notification-success:
+          to: 'titan'
+      - slack-notification-failed:
+          to: 'titan'
+  deploy-prod:
+    <<: *defaults
+    steps:
+      - deploy:
+          to: 'prod'
+      - slack-notification-success:
+          to: 'prod'
+      - slack-notification-failed:
+          to: 'prod'
+
+workflows:
+  version: 2
+  build-test-deploy:
+    jobs:
+      - prepare
+      - test:
+          requires:
+            - prepare
+      - deploy-phoebe:
+          requires:
+            - test
+          filters:
+            branches:
+              only:
+                - develop
+      - deploy-titan:
+          requires:
+            - test
+          filters:
+            branches:
+              only:
+                - staging
+      - deploy-prod:
+          requires:
+            - test
+          filters:
+            branches:
+              only:
+                - main
